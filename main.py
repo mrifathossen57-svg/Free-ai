@@ -43,10 +43,13 @@ def keep_alive():
     print("Flask Keep-Alive server started.")
 # --- End Flask Keep Alive ---
 
+import os
+
 # --- Configuration ---
-TOKEN = '8962527584:AAGeIHz0zZ5zDHViHjM4cJ1In11-AMlV-3c'
-OWNER_ID = 6733373257
-ADMIN_ID = 6733373257
+TOKEN = os.environ.get("BOT_TOKEN")
+OWNER_ID = int(os.environ.get("OWNER_ID", "6733373257"))
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "6733373257"))
+
 YOUR_USERNAME = '@sellerbuyer69'
 UPDATE_CHANNEL = 'https://t.me/free_incometips'
 
