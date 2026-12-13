@@ -1,5 +1,4 @@
-pyTelegramBotAPI
-psutil
 Flask
-requests
-
+Pillow
+psutil
+nodejs-wheel-binaries
