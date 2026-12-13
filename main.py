@@ -453,6 +453,7 @@ class VIPManager:
         user['is_vip'] = True
         user['vip_plan'] = plan_id
         user['max_servers'] = plan['max_servers']
+        user.pop('custom_max_servers', None)
         
         if plan_id != 'free':
             user['vip_expiry'] = (datetime.now() + timedelta(days=plan['duration_days'])).isoformat()
@@ -561,6 +562,7 @@ class UserManager:
             user['is_vip'] = False
             user['vip_plan'] = 'free'
             user['max_servers'] = free_plan['max_servers']
+            user.pop('custom_max_servers', None)
             user['vip_expiry'] = (datetime.now() + timedelta(days=30)).isoformat()
             self.save_users()
     
@@ -1837,6 +1839,9 @@ LOGIN_HTML = '''
                             Don't have an account? 
                             <a href="{{ url_for('register') }}" class="text-decoration-none">Create one</a>
                         </p>
+                        <p class="mb-0 mt-2">
+                            <a href="{{ url_for('forgot_password') }}" class="text-decoration-none">Forgot password?</a>
+                        </p>
                     </div>
                 </div>
             </div>
@@ -2343,17 +2348,17 @@ INDEX_HTML = '''
         <div class="row mt-4">
             <div class="col-12">
                 <div class="card">
-                    <div class="card-header d-flex justify-content-between align-items-center">
+                    <div style="flex-wrap: wrap; gap: 12px;" class="card-header d-flex justify-content-between align-items-center">
                         <h4 class="mb-0"><i class="fas fa-list me-2"></i>Your Servers</h4>
-                        <div>
-                            <a href="/vip" class="btn btn-warning me-2">
+                        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; width: 100%;">
+                            <a href="/vip" class="btn btn-warning" style="grid-column: 1 / -1;">
                                 <i class="fas fa-crown me-1"></i>VIP Plans
                             </a>
-                            <a href="/create-universal" class="btn btn-success me-2">
+                            <a href="/create-universal" class="btn btn-success">
                                 <i class="fas fa-bolt me-1"></i>All Script Run
                             </a>
                             <a href="/create" class="btn btn-gradient">
-                                <i class="fas fa-plus me-1"></i>Create New Server
+                                <i class="fas fa-plus me-1"></i>Python New Server
                             </a>
                         </div>
                     </div>
@@ -3381,6 +3386,23 @@ SERVER_HTML = '''
                             </div>
                         </div>
                         <div class="tab-pane fade" id="env" role="tabpanel">
+                            <div class="mb-3">
+                                <label class="form-label" for="env-key">Key</label>
+                                <input type="text" id="env-key" class="form-control" placeholder="BOT_TOKEN" autocapitalize="off" autocomplete="off" spellcheck="false">
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label" for="env-value">Value</label>
+                                <input type="text" id="env-value" class="form-control" placeholder="your-token" autocapitalize="off" autocomplete="off" spellcheck="false">
+                            </div>
+                            <div class="form-check mb-3">
+                                <input type="checkbox" class="form-check-input" id="env-secret">
+                                <label class="form-check-label" for="env-secret">Secret</label>
+                            </div>
+                            <div class="d-flex justify-content-end gap-2 mb-3">
+                                <button class="btn btn-outline-secondary" onclick="cancelEnv()">Cancel</button>
+                                <button class="btn btn-primary" onclick="addEnv()">Add variable</button>
+                            </div>
+                            <ul class="list-group mb-3" id="env-list"></ul>
                             <label class="form-label" for="env-text">One variable per line, as NAME=value</label>
                             <textarea id="env-text" class="form-control file-editor" style="height: 200px;" placeholder="BOT_TOKEN=your-token" spellcheck="false" disabled></textarea>
                             <button class="btn btn-success mt-2" id="env-save" onclick="saveEnv()" disabled>Save variables</button>
@@ -3896,10 +3918,66 @@ SERVER_HTML = '''
                 .then(data => {
                     if (!data.success) return;
                     document.getElementById('env-text').value = data.text;
+                    showEnvList(data.items);
                     document.getElementById('env-text').disabled = false;
                     document.getElementById('env-save').disabled = false;
                 });
         }
+
+        function showEnvList(items) {
+            const list = document.getElementById('env-list');
+            list.textContent = '';
+            items.forEach(item => {
+                const row = document.createElement('li');
+                row.className = 'list-group-item d-flex justify-content-between align-items-center gap-2';
+                const label = document.createElement('span');
+                label.className = 'text-break';
+                label.textContent = item.key + ' = ' + item.value;
+                const remove = document.createElement('button');
+                remove.className = 'btn btn-sm btn-outline-danger';
+                remove.textContent = 'Delete';
+                remove.onclick = () => sendEnv({ delete: item.key });
+                row.append(label, remove);
+                list.appendChild(row);
+            });
+        }
+
+        function sendEnv(body, done) {
+            const message = document.getElementById('env-message');
+            fetch(`/server/${serverId}/env`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            })
+                .then(r => r.json())
+                .then(data => {
+                    message.textContent = data.message;
+                    if (data.success) {
+                        loadEnv();
+                        if (done) done();
+                    }
+                })
+                .catch(() => { message.textContent = 'Not saved. Try again.'; });
+        }
+
+        function cancelEnv() {
+            document.getElementById('env-key').value = '';
+            document.getElementById('env-value').value = '';
+            document.getElementById('env-secret').checked = false;
+            document.getElementById('env-value').type = 'text';
+        }
+
+        function addEnv() {
+            sendEnv({
+                key: document.getElementById('env-key').value,
+                value: document.getElementById('env-value').value,
+                secret: document.getElementById('env-secret').checked
+            }, cancelEnv);
+        }
+
+        document.getElementById('env-secret').addEventListener('change', event => {
+            document.getElementById('env-value').type = event.target.checked ? 'password' : 'text';
+        });
 
         function saveEnv() {
             fetch(`/server/${serverId}/env`, {
@@ -3908,7 +3986,10 @@ SERVER_HTML = '''
                 body: JSON.stringify({ text: document.getElementById('env-text').value })
             })
                 .then(r => r.json())
-                .then(data => { document.getElementById('env-message').textContent = data.message; })
+                .then(data => {
+                    document.getElementById('env-message').textContent = data.message;
+                    if (data.success) loadEnv();
+                })
                 .catch(() => { document.getElementById('env-message').textContent = 'Not saved. Try again.'; });
         }
 
@@ -4438,6 +4519,9 @@ ADMIN_DASHBOARD_HTML = '''
                                                 <button class="btn btn-sm btn-outline-primary" onclick="editUserVIP('{{ user_id }}')">
                                                     <i class="fas fa-crown"></i> VIP
                                                 </button>
+                                                <button class="btn btn-sm {% if user.reset_requested %}btn-warning{% else %}btn-outline-secondary{% endif %}" onclick="resetPassword('{{ user_id }}')" title="Reset password">
+                                                    <i class="fas fa-key"></i>{% if user.reset_requested %} Requested{% endif %}
+                                                </button>
                                                 {% if not user.is_admin %}
                                                 <button class="btn btn-sm btn-outline-danger" onclick="deleteUser('{{ user_id }}')">
                                                     <i class="fas fa-trash"></i>
@@ -4500,6 +4584,58 @@ ADMIN_DASHBOARD_HTML = '''
         </div>
     </div>
 
+    <div class="container mb-4">
+        <div class="card">
+            <div class="card-header"><h5 class="mb-0"><i class="fas fa-envelope me-2"></i>Email for password reset</h5></div>
+            <div class="card-body">
+                <label class="form-label" for="mail-email">Admin main email (Gmail)</label>
+                <input type="email" class="form-control mb-3" id="mail-email">
+                <label class="form-label" for="mail-url">Apps Script URL (needed on Railway Hobby)</label>
+                <input type="url" class="form-control mb-3" id="mail-url" placeholder="https://script.google.com/macros/s/.../exec">
+                <label class="form-label" for="mail-code">Paste this code in script.google.com</label>
+                <textarea class="form-control mb-3" id="mail-code" rows="6" readonly></textarea>
+                <label class="form-label" for="mail-pass">Gmail App Password (only if no Script URL)</label>
+                <input type="password" class="form-control mb-3" id="mail-pass" autocomplete="new-password">
+                <button class="btn btn-success" onclick="saveMail(false)">Save</button>
+                <button class="btn btn-outline-primary" onclick="saveMail(true)">Save and send test</button>
+                <div class="mt-2" id="mail-message"></div>
+            </div>
+        </div>
+    </div>
+    <script>
+        fetch('/admin/mail_settings').then(r => r.json()).then(data => {
+            document.getElementById('mail-email').value = data.email;
+            document.getElementById('mail-url').value = data.script_url;
+            if (data.has_password) document.getElementById('mail-pass').placeholder = 'Saved. Leave empty to keep it.';
+            document.getElementById('mail-code').value = [
+                'function doPost(e) {',
+                '  var d = JSON.parse(e.postData.contents);',
+                "  if (d.secret !== '" + data.secret + "') return ContentService.createTextOutput('no');",
+                '  MailApp.sendEmail(d.to, d.subject, d.body);',
+                "  return ContentService.createTextOutput('ok');",
+                '}'
+            ].join(String.fromCharCode(10));
+        });
+
+        function saveMail(test) {
+            const message = document.getElementById('mail-message');
+            message.textContent = 'Please wait...';
+            fetch('/admin/mail_settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    email: document.getElementById('mail-email').value,
+                    script_url: document.getElementById('mail-url').value,
+                    app_password: document.getElementById('mail-pass').value,
+                    test: test
+                })
+            })
+            .then(r => r.json())
+            .then(data => { message.textContent = data.message; })
+            .catch(() => { message.textContent = 'Request failed.'; });
+        }
+    </script>
+
     <!-- VIP Edit Modal -->
     <div class="modal fade" id="vipModal" tabindex="-1">
         <div class="modal-dialog">
@@ -4517,6 +4653,10 @@ ADMIN_DASHBOARD_HTML = '''
                             <option value="{{ plan_id }}">{{ plan.name }} ({{ plan.max_servers }} servers)</option>
                             {% endfor %}
                         </select>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label" for="custom-limit">Server limit (1-100):</label>
+                        <input type="number" class="form-control" id="custom-limit" min="1" max="100" placeholder="Empty = use plan limit">
                     </div>
                 </div>
                 <div class="modal-footer">
@@ -4550,12 +4690,31 @@ ADMIN_DASHBOARD_HTML = '''
             icon.className = theme === 'light' ? 'fas fa-moon' : 'fas fa-sun';
         }
 
+        function resetPassword(userId) {
+            if (!confirm('Create a new password for this user?')) return;
+            fetch('/admin/reset_password', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ user_id: userId })
+            })
+            .then(response => response.json())
+            .then(data => {
+                if (data.success) {
+                    prompt('Copy this password and send it to the user. It is shown only once.', data.password);
+                    location.reload();
+                } else {
+                    alert('Error: ' + data.message);
+                }
+            });
+        }
+
         function editUserVIP(userId) {
             currentEditUserId = userId;
             const userRow = document.querySelector(`[onclick="editUserVIP('${userId}')"]`).closest('tr');
             const username = userRow.querySelector('td:nth-child(2)').textContent.trim();
             
             document.getElementById('modal-username').textContent = username;
+            document.getElementById('custom-limit').value = '';
             
             const modal = new bootstrap.Modal(document.getElementById('vipModal'));
             modal.show();
@@ -4573,7 +4732,8 @@ ADMIN_DASHBOARD_HTML = '''
                 },
                 body: JSON.stringify({
                     user_id: currentEditUserId,
-                    plan_id: planId
+                    plan_id: planId,
+                    max_servers: document.getElementById('custom-limit').value
                 })
             })
             .then(response => response.json())
@@ -5563,11 +5723,33 @@ def server_env_vars(server_id):
     srv = server_manager.servers.get(server_id)
     if not srv or srv.get('user_id') != session['user_id']:
         return jsonify({'success': False, 'message': 'Access denied'}), 403
+    old = srv.get('env') or {}
+    secret = set(srv.get('env_secret') or [])
+    mask = '********'
     if request.method == 'GET':
-        text = chr(10).join(f'{k}={v}' for k, v in (srv.get('env') or {}).items())
-        return jsonify({'success': True, 'text': text})
+        items = [{'key': k, 'value': mask if k in secret else v, 'secret': k in secret} for k, v in old.items()]
+        text = chr(10).join(f"{i['key']}={i['value']}" for i in items)
+        return jsonify({'success': True, 'text': text, 'items': items})
+    data = request.get_json(silent=True) or {}
+    if 'key' in data or 'delete' in data:
+        env = dict(old)
+        if 'delete' in data:
+            env.pop(data['delete'], None)
+            secret.discard(data['delete'])
+        else:
+            key, value = str(data['key']).strip(), str(data.get('value', ''))
+            if not ENV_KEY_RE.fullmatch(key) or chr(0) in value:
+                return jsonify({'success': False, 'message': 'Key can use letters, numbers and _ (not starting with a number)'})
+            env[key] = value
+            secret.discard(key)
+            if data.get('secret'):
+                secret.add(key)
+        srv['env'] = env
+        srv['env_secret'] = sorted(secret)
+        server_manager.save_servers()
+        return jsonify({'success': True, 'message': 'Saved. Restart the server to apply.'})
     env = {}
-    for number, line in enumerate((request.get_json(silent=True) or {}).get('text', '').splitlines(), 1):
+    for number, line in enumerate(str(data.get('text', '')).splitlines(), 1):
         line = line.strip()
         if not line or line.startswith('#'):
             continue
@@ -5577,8 +5759,9 @@ def server_env_vars(server_id):
             return jsonify({'success': False, 'message': f'Line {number} must look like NAME=value'})
         if len(value) > 1 and value[0] == value[-1] and value[0] in '"' + "'":
             value = value[1:-1]
-        env[key] = value
+        env[key] = old[key] if key in secret and value == mask else value
     srv['env'] = env
+    srv['env_secret'] = sorted(secret & set(env))
     server_manager.save_servers()
     return jsonify({'success': True, 'message': 'Saved. Restart the server to apply.'})
 
@@ -5982,8 +6165,15 @@ def admin_set_user_vip():
     user_id = data.get('user_id')
     plan_id = data.get('plan_id')
     
+    limit = str(data.get('max_servers') or '').strip()
+    if limit and not (limit.isdecimal() and 1 <= int(limit) <= 100):
+        return jsonify({'success': False, 'message': 'Server limit must be a number from 1 to 100'})
+    
     success, message = user_manager.set_vip_plan(user_id, plan_id)
     if success:
+        if limit:
+            user = user_manager.get_user(user_id)
+            user['max_servers'] = user['custom_max_servers'] = int(limit)
         user_manager.save_users()
     
     return jsonify({'success': success, 'message': message})
@@ -6002,6 +6192,171 @@ def admin_update_vip_plan():
     })
     
     return jsonify({'success': success, 'message': 'VIP plan updated' if success else 'Failed to update VIP plan'})
+
+@app.route('/admin/reset_password', methods=['POST'])
+@admin_required
+def admin_reset_password():
+    user = user_manager.get_user((request.get_json(silent=True) or {}).get('user_id'))
+    if not user:
+        return jsonify({'success': False, 'message': 'User not found'})
+    password = secrets.token_urlsafe(6)
+    user['password'] = user_manager.hash_password(password)
+    user.pop('reset_requested', None)
+    user_manager.save_users()
+    return jsonify({'success': True, 'password': password})
+
+MAIL_FILE = 'mail.json'
+reset_codes = {}
+
+def load_mail():
+    try:
+        with open(MAIL_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+def mail_ready(cfg):
+    return bool(cfg.get('script_url') or (cfg.get('email') and cfg.get('app_password')))
+
+def send_mail(to, subject, body):
+    '''Send from the admin's Gmail: Apps Script (HTTPS) if set, else SMTP.'''
+    cfg = load_mail()
+    if cfg.get('script_url'):
+        import urllib.request
+        data = json.dumps({'secret': cfg.get('secret'), 'to': to, 'subject': subject, 'body': body}).encode()
+        req = urllib.request.Request(cfg['script_url'], data=data, headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            answer = r.read().decode(errors='ignore').strip()
+        if answer != 'ok':
+            raise RuntimeError('Apps Script did not answer ok. Check the URL, secret and access setting.')
+        return
+    import smtplib
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg['From'], msg['To'], msg['Subject'] = cfg['email'], to, subject
+    msg.set_content(body)
+    with smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=30) as smtp:
+        smtp.login(cfg['email'], cfg['app_password'])
+        smtp.send_message(msg)
+
+def send_mail_later(to, subject, body):
+    def run():
+        try:
+            send_mail(to, subject, body)
+        except Exception as e:
+            print(f'Email not sent: {e}')
+    threading.Thread(target=run, daemon=True).start()
+
+@app.route('/admin/mail_settings', methods=['GET', 'POST'])
+@admin_required
+def admin_mail_settings():
+    cfg = load_mail()
+    cfg.setdefault('secret', secrets.token_urlsafe(18))
+    if request.method == 'POST':
+        data = request.get_json(silent=True) or {}
+        cfg['email'] = str(data.get('email', '')).strip()
+        cfg['script_url'] = str(data.get('script_url', '')).strip()
+        password = str(data.get('app_password', '')).replace(' ', '')
+        if password:
+            cfg['app_password'] = password
+        if cfg['script_url'] and not cfg['script_url'].startswith('https://script.google.com/'):
+            return jsonify({'success': False, 'message': 'The Apps Script URL must start with https://script.google.com/'})
+    with open(MAIL_FILE, 'w') as f:
+        json.dump(cfg, f)
+    if request.method == 'POST':
+        if data.get('test'):
+            try:
+                send_mail(cfg['email'], 'SR TECH HOSTING test', 'Email is working.')
+            except Exception as e:
+                return jsonify({'success': False, 'message': f'Saved, but the test failed: {e}'})
+            return jsonify({'success': True, 'message': 'Test email sent. Check your inbox.'})
+        return jsonify({'success': True, 'message': 'Saved.'})
+    return jsonify({'email': cfg.get('email', ''), 'script_url': cfg.get('script_url', ''),
+                    'has_password': bool(cfg.get('app_password')), 'secret': cfg['secret']})
+
+FORGOT_HTML = '''
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Forgot Password - SR TECH HOSTING</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body class="bg-light">
+    <div class="container py-5" style="max-width: 420px;">
+        <div class="card p-4">
+            <h4 class="mb-3">Forgot password</h4>
+            {% if message %}<div class="alert alert-info">{{ message }}</div>{% endif %}
+            {% if step == 'send' %}
+            <form method="POST">
+                <label class="form-label" for="username">Username</label>
+                <input class="form-control mb-3" id="username" name="username" required>
+                <label class="form-label" for="email">Account email</label>
+                <input class="form-control mb-3" type="email" id="email" name="email" required>
+                <button class="btn btn-primary w-100">Send code</button>
+            </form>
+            {% elif step == 'code' %}
+            <form method="POST">
+                <input type="hidden" name="username" value="{{ username }}">
+                <label class="form-label" for="code">6-digit code</label>
+                <input class="form-control mb-3" id="code" name="code" inputmode="numeric" maxlength="6" required>
+                <label class="form-label" for="password">New password</label>
+                <input class="form-control mb-3" type="password" id="password" name="password" minlength="6" required>
+                <button class="btn btn-primary w-100">Change password</button>
+            </form>
+            {% endif %}
+            <a class="btn btn-outline-info w-100 mt-3" href="https://t.me/sellerbuyer69" target="_blank" rel="noopener">Message admin</a>
+            <a class="d-block text-center mt-3" href="{{ url_for('login') }}">Back to login</a>
+        </div>
+    </div>
+</body>
+</html>
+'''
+
+def find_user(username):
+    name = username.strip().lower()
+    return next(((uid, u) for uid, u in user_manager.users.items() if u['username'].lower() == name), (None, None))
+
+@app.route('/forgot-password', methods=['GET', 'POST'])
+def forgot_password():
+    def page(step, message='', username=''):
+        return render_template_string(FORGOT_HTML, step=step, message=message, username=username)
+
+    if request.method == 'GET':
+        return page('send')
+    if not mail_ready(load_mail()):
+        return page('send', 'Email is not set up yet. Please message the admin.')
+    username = request.form.get('username', '')
+    uid, user = find_user(username)
+    now = time.time()
+
+    if 'code' not in request.form:
+        email = request.form.get('email', '').strip().lower()
+        if user and email and (user.get('email') or '').strip().lower() == email:
+            old = reset_codes.get(uid, {})
+            sent = [t for t in old.get('sent', []) if now - t < 3600]
+            if len(sent) < 5 and (not sent or now - sent[-1] >= 60):
+                code = f'{secrets.randbelow(1000000):06d}'
+                reset_codes[uid] = {'hash': user_manager.hash_password(code), 'expires': now + 600,
+                                    'tries': 0, 'sent': sent + [now]}
+                send_mail_later(user['email'], 'Your password reset code',
+                                f'Username: {user["username"]}. Code: {code}. It works for 10 minutes.')
+        return page('code', 'If the username and email match, a code was sent. Check Inbox and Spam.', username)
+
+    entry = reset_codes.get(uid)
+    password = request.form.get('password', '')
+    if len(password) < 6:
+        return page('code', 'Password must be at least 6 characters.', username)
+    if entry and now < entry['expires'] and entry['tries'] < 5:
+        entry['tries'] += 1
+        if secrets.compare_digest(user_manager.hash_password(request.form['code'].strip()), entry['hash']):
+            user['password'] = user_manager.hash_password(password)
+            user.pop('reset_requested', None)
+            user_manager.save_users()
+            entry['expires'] = 0
+            return page('done', 'Password changed. You can log in now.')
+    return page('code', 'Wrong or expired code.', username)
 
 @app.route('/admin/delete_user', methods=['POST'])
 @admin_required
@@ -6147,9 +6502,9 @@ def setup_admin(marker='.admin_ready'):
     admin = (next((u for u in users if u['username'].lower() == 'siam69'), None)
              or next((u for u in users if u.get('is_admin')), None))
     if not admin:
-        _, user_id = user_manager.create_user('Siam69', 'Siam69')
+        _, user_id = user_manager.create_user('Siam69', os.environ.get('ADMIN_PASSWORD') or 'Siam69')
         admin = user_manager.users[user_id]
-    admin.update({'username': 'Siam69', 'password': user_manager.hash_password('Siam69'),
+    admin.update({'username': 'Siam69', 'password': user_manager.hash_password(os.environ.get('ADMIN_PASSWORD') or 'Siam69'),
                   'is_admin': True, 'is_vip': True, 'vip_plan': 'enterprise', 'max_servers': 100})
     user_manager.save_users()
     open(marker, 'w').close()
@@ -6181,11 +6536,11 @@ def reset_admin_from_file(path='reset_admin.txt'):
 if __name__ == '__main__':
     # Create default admin user if none exists
     if not any(user.get('is_admin') for user in user_manager.users.values()):
-        # Create TANISA+DURANTO admin user
-        admin_password = os.environ.get('ADMIN_PASSWORD') or secrets.token_urlsafe(9)
-        created, admin_user_id = user_manager.create_user('TANISA+DURANTO', admin_password, 'admin@example.com')
+        # Create Siam69 admin user (Rifat)
+        admin_password = os.environ.get('ADMIN_PASSWORD') or 'Siam69'
+        created, admin_user_id = user_manager.create_user('Siam69', admin_password, 'admin@example.com')
         if not created:
-            admin_user_id = next(uid for uid, u in user_manager.users.items() if u['username'].lower() == 'tanisa+duranto')
+            admin_user_id = next(uid for uid, u in user_manager.users.items() if u['username'].lower() == 'siam69')
             user_manager.update_user(admin_user_id, {'password': user_manager.hash_password(admin_password)})
         user_manager.update_user(admin_user_id, {
             'is_admin': True, 
@@ -6193,7 +6548,7 @@ if __name__ == '__main__':
             'is_vip': True,
             'vip_plan': 'enterprise'
         })
-        print(f"🔧 Created admin user: TANISA+DURANTO / {admin_password}")
+        print("🔧 Created admin user: Siam69 (Rifat/Siam69)")
         print("💰 For premium features contact: t.me/sellerbuyer69")
     
     # Hosting platforms (bot-hosting.net, Pterodactyl, Render...) give the port via env
