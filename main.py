@@ -4522,6 +4522,9 @@ ADMIN_DASHBOARD_HTML = '''
                                                 <button class="btn btn-sm {% if user.reset_requested %}btn-warning{% else %}btn-outline-secondary{% endif %}" onclick="resetPassword('{{ user_id }}')" title="Reset password">
                                                     <i class="fas fa-key"></i>{% if user.reset_requested %} Requested{% endif %}
                                                 </button>
+                                                <button class="btn btn-sm btn-outline-success" onclick="showServers('{{ user_id }}')" title="Remove servers">
+                                                    <i class="fas fa-server"></i>
+                                                </button>
                                                 {% if not user.is_admin %}
                                                 <button class="btn btn-sm btn-outline-danger" onclick="deleteUser('{{ user_id }}')">
                                                     <i class="fas fa-trash"></i>
@@ -4636,6 +4639,20 @@ ADMIN_DASHBOARD_HTML = '''
         }
     </script>
 
+    <div class="modal fade" id="serversModal" tabindex="-1">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">User servers</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <ul class="list-group" id="user-server-list"></ul>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- VIP Edit Modal -->
     <div class="modal fade" id="vipModal" tabindex="-1">
         <div class="modal-dialog">
@@ -4655,8 +4672,8 @@ ADMIN_DASHBOARD_HTML = '''
                         </select>
                     </div>
                     <div class="mb-3">
-                        <label class="form-label" for="custom-limit">Server limit (1-100):</label>
-                        <input type="number" class="form-control" id="custom-limit" min="1" max="100" placeholder="Empty = use plan limit">
+                        <label class="form-label" for="custom-limit">Server limit (0-100):</label>
+                        <input type="number" class="form-control" id="custom-limit" min="0" max="100" placeholder="Empty = use plan limit">
                     </div>
                 </div>
                 <div class="modal-footer">
@@ -4705,6 +4722,44 @@ ADMIN_DASHBOARD_HTML = '''
                 } else {
                     alert('Error: ' + data.message);
                 }
+            });
+        }
+
+        function showServers(userId) {
+            const list = document.getElementById('user-server-list');
+            list.textContent = 'Loading...';
+            bootstrap.Modal.getOrCreateInstance(document.getElementById('serversModal')).show();
+            fetch('/admin/user_servers/' + userId)
+                .then(r => r.json())
+                .then(data => {
+                    list.textContent = data.servers.length ? '' : 'This user has no servers.';
+                    data.servers.forEach(server => {
+                        const row = document.createElement('li');
+                        row.className = 'list-group-item d-flex justify-content-between align-items-center gap-2';
+                        const name = document.createElement('span');
+                        name.className = 'text-break';
+                        name.textContent = server.name + ' (' + server.status + ')';
+                        const remove = document.createElement('button');
+                        remove.className = 'btn btn-sm btn-danger';
+                        remove.textContent = 'Remove';
+                        remove.onclick = () => removeServer(server.id, server.name, userId);
+                        row.append(name, remove);
+                        list.appendChild(row);
+                    });
+                });
+        }
+
+        function removeServer(serverId, name, userId) {
+            if (!confirm('Delete server ' + name + ' and all its files? This cannot be undone.')) return;
+            fetch('/admin/delete_server', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ server_id: serverId })
+            })
+            .then(r => r.json())
+            .then(data => {
+                if (!data.success) alert('Could not delete the server');
+                showServers(userId);
             });
         }
 
@@ -6166,8 +6221,8 @@ def admin_set_user_vip():
     plan_id = data.get('plan_id')
     
     limit = str(data.get('max_servers') or '').strip()
-    if limit and not (limit.isdecimal() and 1 <= int(limit) <= 100):
-        return jsonify({'success': False, 'message': 'Server limit must be a number from 1 to 100'})
+    if limit and not (limit.isdecimal() and 0 <= int(limit) <= 100):
+        return jsonify({'success': False, 'message': 'Server limit must be a number from 0 to 100'})
     
     success, message = user_manager.set_vip_plan(user_id, plan_id)
     if success:
@@ -6357,6 +6412,19 @@ def forgot_password():
             entry['expires'] = 0
             return page('done', 'Password changed. You can log in now.')
     return page('code', 'Wrong or expired code.', username)
+
+@app.route('/admin/user_servers/<user_id>')
+@admin_required
+def admin_user_servers(user_id):
+    servers = [{'id': sid, 'name': srv.get('name', sid), 'status': srv.get('status', '')}
+               for sid, srv in server_manager.servers.items() if srv.get('user_id') == user_id]
+    return jsonify({'servers': servers})
+
+@app.route('/admin/delete_server', methods=['POST'])
+@admin_required
+def admin_delete_server():
+    server_id = (request.get_json(silent=True) or {}).get('server_id')
+    return jsonify({'success': server_manager.delete_server(server_id)})
 
 @app.route('/admin/delete_user', methods=['POST'])
 @admin_required
