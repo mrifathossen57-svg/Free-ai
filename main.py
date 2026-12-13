@@ -21,6 +21,13 @@ import base64
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
 
+# Railway: set a Volume (e.g. mounted at /data) and the variable DATA_DIR=/data
+# -> servers, logs, users and all uploads are kept there and survive redeploys.
+_DATA_DIR = os.environ.get('DATA_DIR')
+if _DATA_DIR:
+    os.makedirs(_DATA_DIR, exist_ok=True)
+    os.chdir(_DATA_DIR)
+
 app = Flask(__name__)
 
 def _load_secret_key():
@@ -1201,6 +1208,102 @@ class UniversalRunner:
             return None
         return best[1], best[0][0] == 0, best[0][1]
 
+
+    NODE_ENTRY_NAMES = ['index.js', 'bot.js', 'app.js', 'server.js', 'main.js', 'start.js',
+                        'run.js', 'src/index.js']
+    JS_EXT = ('.js', '.mjs', '.cjs')
+
+    @staticmethod
+    def _start_script_target_missing(pkg_dir, start_cmd):
+        """True when package.json "start" is `node <file>` but <file> does not exist."""
+        m = re.search(r'\bnode(?:mon)?\s+((?:-\S+\s+)*)([^\s&|;]+)', start_cmd or '')
+        if not m:
+            return False
+        target = m.group(2)
+        if target.startswith('-'):
+            return False
+        return not os.path.exists(os.path.join(pkg_dir, target))
+
+    @staticmethod
+    def _pick_loose_js(root):
+        """Pick the most likely entry among ANY .js files of a folder (any file name)."""
+        best = None
+        try:
+            names = os.listdir(root)
+        except Exception:
+            return None
+        for f in names:
+            full = os.path.join(root, f)
+            if not os.path.isfile(full) or not f.endswith(UniversalRunner.JS_EXT):
+                continue
+            low = f.lower()
+            if (low.endswith('.min.js') or '.config.' in low or f.startswith('.')
+                    or low.startswith(('test', 'jest', 'webpack', 'eslint', 'babel', 'gulpfile',
+                                       'gruntfile', 'rollup', 'vite'))):
+                continue
+            score = 3
+            try:
+                with open(full, encoding='utf-8', errors='ignore') as fh:
+                    code = fh.read(300000)
+                if re.search(r'\.listen\(|\.launch\(|startPolling|\.login\(|setInterval|createServer|'
+                             r'new Telegraf|TelegramBot|new Client\(|\.connect\(', code):
+                    score = 0
+                elif re.search(r'\brequire\(|^\s*import\s', code, re.M):
+                    score = 1
+                else:
+                    score = 2
+                size = len(code)
+            except Exception:
+                size = 0
+            key = (score, -size, f)
+            if best is None or key < best[0]:
+                best = (key, f)
+        return best[1] if best else None
+
+    @staticmethod
+    def find_node_project(path):
+        """Find a runnable Node project: project root first, then sub-folders (depth <= 2).
+        Returns (cwd_rel, cmd, entry) or None. Works with ANY .js file name."""
+        j = UniversalRunner._join
+        node = shutil.which('node') or 'node'
+        base_depth = path.rstrip(os.sep).count(os.sep)
+        found = []
+        for root, dirs, files in os.walk(path):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_SCAN_DIRS and not d.startswith('.'))
+            depth = root.rstrip(os.sep).count(os.sep) - base_depth
+            if depth > 2:
+                dirs[:] = []
+                continue
+            if 'package.json' in files or any(f.endswith(UniversalRunner.JS_EXT) for f in files):
+                found.append((depth, root))
+        found.sort(key=lambda t: (t[0], t[1]))
+        for depth, root in found:
+            rel = os.path.relpath(root, path)
+            rel = '' if rel == '.' else rel.replace(os.sep, '/')
+            prefix = (rel + '/') if rel else ''
+            pkg = {}
+            pf = os.path.join(root, 'package.json')
+            if os.path.isfile(pf):
+                try:
+                    with open(pf, encoding='utf-8', errors='ignore') as fh:
+                        pkg = json.load(fh)
+                except Exception:
+                    pkg = {}
+            start = (pkg.get('scripts') or {}).get('start')
+            if start and not UniversalRunner._start_script_target_missing(root, start):
+                return rel, 'npm start', ('npm start (' + rel + ')') if rel else 'npm start'
+            cands = ([pkg['main']] if isinstance(pkg.get('main'), str) and pkg.get('main') else [])
+            cands += UniversalRunner.NODE_ENTRY_NAMES
+            for c in cands:
+                if c.endswith('.py'):
+                    continue
+                if os.path.isfile(os.path.join(root, c)):
+                    return rel, j([node, c]), prefix + c
+            loose = UniversalRunner._pick_loose_js(root)
+            if loose:
+                return rel, j([node, loose]), prefix + loose
+        return None
+
     @staticmethod
     def detect(path, custom_cmd='', port=0):
         """Return dict(type, cmd, cwd, entry) or None when nothing runnable is found."""
@@ -1220,6 +1323,11 @@ class UniversalRunner:
                     if ':' in line and not line.startswith('#'):
                         k, v = line.split(':', 1)
                         cmds[k.strip()] = v.strip()
+            if len(cmds) > 1:
+                # several lines in Procfile -> run ALL of them together (like Railway / Heroku)
+                combined = ' & '.join('( ' + v + ' )' for v in cmds.values()) + ' & wait'
+                return {'type': 'procfile', 'cmd': combined, 'cwd': '',
+                        'entry': 'Procfile (all: ' + ', '.join(cmds) + ')'}
             for key in ('web', 'worker', 'bot'):
                 if cmds.get(key):
                     return {'type': 'procfile', 'cmd': cmds[key], 'cwd': '',
@@ -1239,32 +1347,33 @@ class UniversalRunner:
         if py_entry and py_entry[1] and py_entry[2] == 0:
             return python_result()
 
-        # Node.js
-        pkg_file = os.path.join(path, 'package.json')
-        if os.path.isfile(pkg_file):
-            try:
-                with open(pkg_file, encoding='utf-8', errors='ignore') as fh:
-                    pkg = json.load(fh)
-            except Exception:
-                pkg = {}
-            if (pkg.get('scripts') or {}).get('start'):
-                return {'type': 'node', 'cmd': 'npm start', 'cwd': '', 'entry': 'npm start'}
-            candidates = ([pkg['main']] if pkg.get('main') else []) + [
-                'index.js', 'bot.js', 'app.js', 'server.js', 'main.js', 'src/index.js']
-            for c in candidates:
-                if os.path.isfile(os.path.join(path, c)):
-                    return {'type': 'node', 'cmd': j([shutil.which('node') or 'node', c]),
-                            'cwd': '', 'entry': c}
+        # Node.js  (any .js file name, root or sub-folder)
+        node_proj = UniversalRunner.find_node_project(path)
+        if node_proj and (os.path.isfile(os.path.join(path, 'package.json')) or not py_entry):
+            cwd_rel, cmd, entry = node_proj
+            return {'type': 'node', 'cmd': cmd, 'cwd': cwd_rel, 'entry': entry}
 
         if py_entry:
             return python_result()
 
-        if os.path.isfile(os.path.join(path, 'index.php')):
-            return {'type': 'php', 'cmd': f'php -S 0.0.0.0:{port}', 'cwd': '', 'entry': 'index.php'}
+        # PHP (index.php, or any .php file in the root)
+        try:
+            root_files = sorted(os.listdir(path))
+        except Exception:
+            root_files = []
+        php_files = [f for f in root_files if f.endswith('.php')]
+        if php_files:
+            entry = 'index.php' if 'index.php' in php_files else php_files[0]
+            router = '' if entry == 'index.php' else ' ' + shlex.quote(entry)
+            return {'type': 'php', 'cmd': f'php -S 0.0.0.0:{port}{router}', 'cwd': '', 'entry': entry}
 
+        # Shell (known names first, then any .sh in the root)
+        sh_files = [f for f in root_files if f.endswith('.sh')]
         for sh in ('start.sh', 'run.sh', 'main.sh', 'bot.sh'):
-            if os.path.isfile(os.path.join(path, sh)):
+            if sh in sh_files:
                 return {'type': 'shell', 'cmd': f'bash {sh}', 'cwd': '', 'entry': sh}
+        if sh_files:
+            return {'type': 'shell', 'cmd': 'bash ' + shlex.quote(sh_files[0]), 'cwd': '', 'entry': sh_files[0]}
 
         if os.path.isfile(os.path.join(path, 'index.html')):
             return {'type': 'static', 'cmd': j([py, '-m', 'http.server', str(port), '--bind', '0.0.0.0']),
@@ -1461,9 +1570,10 @@ class UniversalRunner:
                 UniversalRunner._log(log_file, 'No requirements.txt - nothing to download for Python.')
 
             # 4) package.json  (85% -> 97%)
-            if os.path.isfile(os.path.join(path, 'package.json')) and ptype in ('node', 'custom', 'procfile'):
+            npm_dir = os.path.join(path, srv.get('run_cwd') or '') if ptype == 'node' else path
+            if os.path.isfile(os.path.join(npm_dir, 'package.json')) and ptype in ('node', 'custom', 'procfile'):
                 P(srv, 86, 'Downloading Node.js packages (npm install)...')
-                if not UniversalRunner.npm_install([], path, log_file):
+                if not UniversalRunner.npm_install([], npm_dir, log_file):
                     failed.append('npm install')
 
             P(srv, 98, 'Finishing...')
@@ -1545,17 +1655,34 @@ class UniversalRunner:
     # ---------------------------------------------------------- manual install (Packages page)
     @staticmethod
     def manual_install_packages(server_id, package_text):
+        """Packages page: works for pip (Python) AND npm (Node).
+        'npm install telegraf' / 'pip install flask' / plain names are all accepted."""
         srv = server_manager.servers[server_id]
         tokens = [t for t in re.split(r'[\s,]+', package_text.strip()) if t]
-        bad = [t for t in tokens if not re.fullmatch(r'[A-Za-z0-9._\-\[\]=<>!~]+', t) or t.startswith('-')]
+        force = None
+        while tokens and tokens[0].lower() in ('npm', 'npx', 'yarn', 'pnpm', 'pip', 'pip3',
+                                               'python', 'python3', '-m', 'install', 'i', 'add'):
+            first = tokens.pop(0).lower()
+            if first in ('npm', 'npx', 'yarn', 'pnpm'):
+                force = 'npm'
+            elif first in ('pip', 'pip3'):
+                force = 'pip'
+        bad = [t for t in tokens if not re.fullmatch(r'[A-Za-z0-9._\-\[\]=<>!~@/^]+', t) or t.startswith('-')]
         if not tokens or bad:
             return False, 'Invalid package name.', 'Invalid package name: ' + ', '.join(bad or [package_text])
         log_file = os.path.join(srv['log_path'], 'install_manual.log')
         open(log_file, 'w').close()
-        ok_all = True
-        for t in tokens:
-            if not UniversalRunner.pip_install([t], srv['path'], log_file, timeout=600):
-                ok_all = False
+        use_npm = (force == 'npm') or (force is None and srv.get('project_type') == 'node')
+        if use_npm:
+            run_dir = os.path.join(srv['path'], srv.get('run_cwd') or '')
+            if not os.path.isdir(run_dir):
+                run_dir = srv['path']
+            ok_all = UniversalRunner.npm_install(tokens, run_dir, log_file, timeout=900)
+        else:
+            ok_all = True
+            for t in tokens:
+                if not UniversalRunner.pip_install([t], srv['path'], log_file, timeout=600):
+                    ok_all = False
         srv['install_log_path'] = log_file
         UniversalRunner._save()
         content = UniversalRunner._tail(log_file, 8000)
@@ -1584,14 +1711,15 @@ class UniversalRunner:
 
     # ---------------------------------------------------------- run
     @staticmethod
-    def _spawn(server_id):
+    def _spawn(server_id, fresh=True):
         srv = server_manager.servers[server_id]
         cmd = srv.get('run_cmd')
         if not cmd:
             raise RuntimeError('No start command')
         cwd = os.path.join(srv['path'], srv.get('run_cwd') or '')
         log_path = os.path.join(srv['log_path'], 'server.log')
-        open(log_path, 'w').close()                       # fresh log for every start
+        if fresh:
+            open(log_path, 'w').close()                   # fresh log for every manual start
         log_file = open(log_path, 'a', encoding='utf-8', errors='replace')  # append: safe to clear later
 
         env = server_env(srv)
@@ -1662,6 +1790,26 @@ class UniversalRunner:
             srv['status'] = 'stopped'
             srv.pop('started_at', None)
             UniversalRunner._save()
+
+            # AUTO-FIX: install the missing package, then start the script again (max 10 times per Start)
+            if fix and srv.get('auto_fix_tries', 0) < 10:
+                kind, mod, pkg = fix
+                target = pkg if kind == 'npm' else (pkg or None)
+                if target:
+                    srv['auto_fix_tries'] = srv.get('auto_fix_tries', 0) + 1
+                    UniversalRunner._log(log_path, f'[HOST] AUTO-FIX: installing {target} ...')
+                    run_dir = os.path.join(srv['path'], srv.get('run_cwd') or '')
+                    if not os.path.isdir(run_dir):
+                        run_dir = srv['path']
+                    if kind == 'pip':
+                        ok = UniversalRunner.pip_install([target], run_dir, log_path, timeout=600)
+                    else:
+                        ok = UniversalRunner.npm_install([target], run_dir, log_path, timeout=600)
+                    if ok and server_id not in server_processes:
+                        UniversalRunner._log(log_path, f'[HOST] {target} installed - restarting the script...')
+                        UniversalRunner._spawn(server_id, fresh=False)
+                    else:
+                        UniversalRunner._log(log_path, f'[HOST] AUTO-FIX failed for {target}. Install it manually from Packages.')
         except Exception as e:
             print(f'Watcher error for {server_id}: {e}')
 
@@ -1672,17 +1820,25 @@ class UniversalRunner:
             return False, 'Setup is still running. Please wait until loading reaches 100%.'
         server_manager.stop_server(server_id)
 
-        if not srv.get('run_cmd'):
+        stale = False
+        if srv.get('run_cmd') and not srv.get('custom_cmd') and srv.get('project_type') in ('node', 'python'):
+            cwd0 = os.path.join(srv['path'], srv.get('run_cwd') or '')
+            m0 = re.search(r'(?:node|python3?)\s+(?:-\S+\s+)*([^\s]+\.(?:js|mjs|cjs|py))\s*$', srv['run_cmd'].replace("'", ''))
+            if m0 and not os.path.exists(os.path.join(cwd0, m0.group(1))):
+                stale = True
+        if not srv.get('run_cmd') or stale:
             det = UniversalRunner.detect(srv['path'], srv.get('custom_cmd', ''), srv['port'])
             if not det:
                 return False, 'No runnable file found (main.py / app.py / bot.py / index.js / index.php ...).'
             srv.update({'project_type': det['type'], 'run_cmd': det['cmd'],
                         'run_cwd': det.get('cwd', ''), 'main_file': det['entry']})
+        srv['auto_fix_tries'] = 0
         if srv.get('project_type') == 'node':
             ensure_node()
-            if (os.path.isfile(os.path.join(srv['path'], 'package.json'))
-                    and not os.path.isdir(os.path.join(srv['path'], 'node_modules'))):
-                if UniversalRunner.npm_install([], srv['path'], srv['install_log_path']):
+            node_dir = os.path.join(srv['path'], srv.get('run_cwd') or '')
+            if (os.path.isfile(os.path.join(node_dir, 'package.json'))
+                    and not os.path.isdir(os.path.join(node_dir, 'node_modules'))):
+                if UniversalRunner.npm_install([], node_dir, srv['install_log_path']):
                     srv['install_success'] = True
                     srv['install_message'] = 'Dependencies installed.'
         try:
@@ -5957,7 +6113,7 @@ def dependency_management(server_id):
                                         </div>
                                         <div class="card-body">
                                             <div class="input-group mb-3">
-                                                <input type="text" class="form-control" id="packageName" placeholder="Package name (e.g., flask, django)">
+                                                <input type="text" class="form-control" id="packageName" placeholder="Package name (e.g., flask, requests  or  npm install telegraf)">
                                                 <button class="btn btn-success" onclick="installPackage()">
                                                     <i class="fas fa-download me-2"></i>Install
                                                 </button>
